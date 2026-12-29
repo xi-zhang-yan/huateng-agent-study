@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>Agent Gateway 控制台</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; background:#0f172a; color:#e2e8f0; }
+  header { padding: 16px 24px; background:#1e293b; border-bottom:1px solid #334155; display:flex; justify-content:space-between; align-items:center;}
+  header h1 { font-size:18px; margin:0; }
+  header .badge { font-size:12px; color:#94a3b8; }
+  .layout { display:grid; grid-template-columns: 360px 1fr 360px; gap:16px; padding:16px 24px; height:calc(100vh - 60px); }
+  .panel { background:#1e293b; border:1px solid #334155; border-radius:8px; padding:16px; overflow:auto; }
+  .panel h2 { font-size:14px; margin:0 0 12px; color:#94a3b8; text-transform:uppercase; letter-spacing:1px; }
+  label { display:block; font-size:12px; margin:8px 0 4px; color:#cbd5e1;}
+  input, select, textarea { width:100%; padding:8px; background:#0f172a; color:#e2e8f0; border:1px solid #334155; border-radius:4px; font-size:13px;}
+  textarea { min-height:120px; font-family:monospace;}
+  button { padding:8px 14px; background:#2563eb; color:#fff; border:0; border-radius:4px; cursor:pointer; font-size:13px; margin-right:6px;}
+  button.secondary { background:#475569; }
+  button.danger { background:#dc2626; }
+  .row { display:flex; gap:8px; align-items:center; margin-top:12px; }
+  pre { background:#0f172a; padding:12px; border-radius:4px; font-size:12px; white-space:pre-wrap; word-break:break-all; max-height:60vh; overflow:auto; margin:0;}
+  .log { font-size:11px; color:#94a3b8;}
+  .pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px; margin-right:4px; }
+  .pill.ok { background:#166534; }
+  .pill.bad { background:#7f1d1d; }
+  .pill.warn { background:#78350f; }
+  .chunk { color:#bbf7d0; }
+  .err { color:#fca5a5; }
+  .meta { color:#94a3b8; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛡 Agent Gateway 控制台</h1>
+  <span class="badge" id="modelInfo">模型加载中...</span>
+</header>
+
+<div class="layout">
+  <!-- 左：请求构造 -->
+  <div class="panel">
+    <h2>1. 请求构造</h2>
+    <label>协议</label>
+    <select id="protocol">
+      <option value="chat">Chat Completions</option>
+      <option value="responses">Responses</option>
+    </select>
+
+    <label>模型</label>
+    <select id="model"></select>
+
+    <label>系统提示词模板</label>
+    <select id="template">
+      <option value="">(默认)</option>
+      <option value="system_default">system_default</option>
+      <option value="system_vision">system_vision</option>
+    </select>
+
+    <label>用户输入</label>
+    <textarea id="userInput">用一句话介绍 LangGraph。</textarea>
+
+    <div class="row">
+      <label style="display:inline;"><input type="checkbox" id="stream" checked style="width:auto;"> 流式 (SSE)</label>
+    </div>
+
+    <div class="row">
+      <button onclick="send()">发送请求</button>
+      <button class="danger" onclick="cancel()">取消</button>
+    </div>
+
+    <div class="row">
+      <button class="secondary" onclick="replay()">重放 (after_seq)</button>
+    </div>
+
+    <label style="margin-top:16px;">当前任务 ID</label>
+    <input id="taskId" readonly placeholder="resp_xxx" />
+
+    <label>已收到最大 seq</label>
+    <input id="maxSeq" value="0" />
+  </div>
+
+  <!-- 中：响应 -->
+  <div class="panel">
+    <h2>2. 响应流</h2>
+    <pre id="output">（等待请求）</pre>
+  </div>
+
+  <!-- 右：运维指标 -->
+  <div class="panel">
+    <h2>3. 路由健康</h2>
+    <pre id="health">（加载中）</pre>
+
+    <h2 style="margin-top:16px;">最近请求</h2>
+    <pre id="reqs">（加载中）</pre>
+  </div>
+</div>
+
+<script>
+let currentTaskId = null;
+let currentController = null;
+let maxSeq = 0;
+
+async function loadModels() {
+  const r = await fetch('/admin/models');
+  const data = await r.json();
+  const sel = document.getElementById('model');
+  sel.innerHTML = '';
+  for (const id of Object.keys(data.models)) {
+    const opt = document.createElement('option');
+    opt.value = id; opt.textContent = id;
+    sel.appendChild(opt);
+  }
+  document.getElementById('modelInfo').textContent =
+    `已注册模型 ${Object.keys(data.models).length} 个 · 能力表 ${Object.keys(data.capabilities).length} 类`;
+  document.getElementById('health').textContent = JSON.stringify(data, null, 2);
+}
+
+async function loadReqs() {
+  const r = await fetch('/admin/requests?limit=10');
+  const data = await r.json();
+  document.getElementById('reqs').textContent = JSON.stringify(data, null, 2);
+}
+
+function log(html, cls='') {
+  const out = document.getElementById('output');
+  out.innerHTML += `\n<span class="${cls}">${html}</span>`;
+  out.scrollTop = out.scrollHeight;
+}
+
+async function send() {
+  document.getElementById('output').textContent = '';
+  maxSeq = 0;
+  const protocol = document.getElementById('protocol').value;
+  const model = document.getElementById('model').value;
+  const userInput = document.getElementById('userInput').value;
+  const stream = document.getElementById('stream').checked;
+  const tpl = document.getElementById('template').value || null;
+
+  let body, url;
+  if (protocol === 'chat') {
+    url = '/v1/chat/completions';
+    body = { model, messages: [{role:'user', content: userInput}], stream };
+  } else {
+    url = '/v1/responses';
+    body = { model, input: userInput, stream };
+  }
+  if (tpl) body.prompt_template = tpl;
+
+  currentController = new AbortController();
+
+  if (!stream) {
+    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json();
+    document.getElementById('output').textContent = JSON.stringify(j, null, 2);
+    await loadModels(); await loadReqs();
+    return;
+  }
+
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body), signal: currentController.signal});
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, {stream:true});
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const chunk = buf.slice(0, idx); buf = buf.slice(idx+2);
+      handleSSE(chunk);
+    }
+  }
+  await loadModels(); await loadReqs();
+}
+
+function handleSSE(text) {
+  let event = 'message', data = '';
+  for (const line of text.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) data += line.slice(5).trim();
+  }
+  if (!data) return;
+  let payload;
+  try { payload = JSON.parse(data); } catch { payload = data; }
+  if (payload.task_id) {
+    currentTaskId = payload.task_id;
+    document.getElementById('taskId').value = payload.task_id;
+  }
+  if (payload.seq) { maxSeq = Math.max(maxSeq, payload.seq); document.getElementById('maxSeq').value = maxSeq; }
+
+  if (event === 'response.output_text.delta') {
+    const delta = payload?.choices?.[0]?.delta?.content ?? '';
+    log(delta, 'chunk');
+  } else if (event === 'route.chosen') {
+    log(`\n[路由] 已选择模型: ${payload.model}\n`, 'meta');
+  } else if (event === 'response.completed') {
+    log(`\n[完成]\n`, 'meta');
+  } else if (event === 'response.failed') {
+    log(`\n[失败] ${payload.error}\n`, 'err');
+  } else if (event === 'response.cancelled') {
+    log(`\n[已取消]\n`, 'err');
+  } else {
+    log(`\n[${event}] ${JSON.stringify(payload)}\n`, 'meta');
+  }
+}
+
+async function cancel() {
+  if (!currentTaskId) return alert('尚无任务');
+  if (currentController) currentController.abort();
+  const r = await fetch(`/v1/responses/${currentTaskId}/cancel`, {method:'POST'});
+  log(`\n[取消] ${await r.text()}\n`, 'err');
+}
+
+async function replay() {
+  if (!currentTaskId) return alert('尚无任务');
+  const after = parseInt(document.getElementById('maxSeq').value || '0');
+  const r = await fetch(`/v1/responses/${currentTaskId}/stream?after_seq=${after}`);
+  const reader = r.body.getReader(); const decoder = new TextDecoder(); let buf = '';
+  log(`\n[重放] after_seq=${after}\n`, 'meta');
+  while (true) {
+    const {done, value} = await reader.read(); if (done) break;
+    buf += decoder.decode(value, {stream:true});
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) >= 0) { handleSSE(buf.slice(0, idx)); buf = buf.slice(idx+2); }
+  }
+}
+
+loadModels();
+setInterval(loadModels, 5000);
+setInterval(loadReqs, 5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+# ============================================================
+# Agent Gateway 主配置文件
+# 所有配置均可通过环境变量 ${VAR} 注入（敏感信息严禁写入此文件）
+# ============================================================
+
+server:
+  host: 0.0.0.0
+  port: 8000
+  workers: 1
+
+storage:
+  # 可选: sqlite | mysql
+  backend: sqlite
+  sqlite_url: sqlite+aiosqlite:///./data/gateway.db
+  mysql_url: mysql+asyncmy://root:root@127.0.0.1:3306/agent_gateway?charset=utf8mb4
+  # 任务事件保留条数（内存中），超过后仅保留最近窗口
+  event_window: 2000
+
+tracing:
+  enabled: true
+  service_name: agent-gateway
+  sample_ratio: 1.0
+
+# ------------------------------------------------------------
+# 模型注册表：所有通过网关对外暴露的模型
+# ------------------------------------------------------------
+models:
+  - id: gpt-4o-mini
+    type: llm
+    provider: openai_compatible
+    base_url: https://api.openai.com/v1
+    api_key: ${OPENAI_API_KEY}
+    model: gpt-4o-mini
+    capabilities: [chat, streaming, tools, vision]
+    priority: 10
+    timeout: 60
+    max_retries: 2
+    limits:
+      rpm: 600
+      concurrency: 50
+    headers: {}
+
+  - id: qwen-plus
+    type: llm
+    provider: openai_compatible
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key: ${DASHSCOPE_API_KEY}
+    model: qwen-plus
+    capabilities: [chat, streaming, tools]
+    priority: 5
+    timeout: 60
+    max_retries: 2
+    limits:
+      rpm: 300
+      concurrency: 20
+    headers: {}
+
+  # 本地 Mock 模型（用于离线测试/演示）
+  - id: mock-local
+    type: llm
+    provider: mock
+    base_url: http://localhost
+    api_key: ""
+    model: mock-local
+    capabilities: [chat, streaming]
+    priority: 1
+    timeout: 5
+    max_retries: 1
+    limits:
+      concurrency: 5
+    headers: {}
+
+routing:
+  strategy: weighted_score
+  # 触发熔断的连续失败次数
+  failure_threshold: 3
+  # 熔断冷却时间（秒）
+  cooldown_seconds: 30
+  # 综合选路权重
+  weights:
+    latency: 0.5
+    error_rate: 0.4
+    load: 0.1
+
+retry:
+  max_attempts: 3
+  backoff_base: 0.2
+  backoff_max: 2.0
+  retry_status: [429, 500, 502, 503, 504]
+
+# ------------------------------------------------------------
+# 系统提示词模板
+# ------------------------------------------------------------
+prompts:
+  dir: ./config/prompts
+  default_template: system_default
+  templates:
+    system_default:
+      file: system_default.j2
+      variables:
+        assistant_name: "企业AI助手"
+        company: "Acme Inc."
+    system_vision:
+      file: system_vision.j2
+      variables:
+        assistant_name: "多模态分析助手"
