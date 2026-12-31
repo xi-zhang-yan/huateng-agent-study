@@ -8,15 +8,30 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.schemas import ChatCompletionRequest
 from app.service.gateway import get_gateway
 
 router = APIRouter()
+
+
+def require_gateway_key(authorization: str | None = Header(default=None)) -> None:
+    """当配置了 server.api_keys 时验证 Bearer Key；未配置时保留本机开发用法。"""
+    # 只在 Gateway 的调用方 Key 列表非空时启用；上游模型 Key 不可用于调用本网关。
+    keys = get_gateway().settings.api_keys
+    if not keys:
+        return
+    scheme, _, supplied = (authorization or "").partition(" ")
+    # compare_digest 降低逐字符比较带来的时序泄露；错误只说明凭据无效，不回显收到的值。
+    if scheme.lower() != "bearer" or not supplied or not any(
+        hmac.compare_digest(supplied, key) for key in keys
+    ):
+        raise HTTPException(status_code=401, detail="missing_or_invalid_api_key", headers={"WWW-Authenticate": "Bearer"})
 
 # 关闭中间层缓冲，否则流式内容会被攒齐后一次性下发。
 SSE_HEADERS = {
@@ -31,7 +46,7 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@router.get("/v1/usage")
+@router.get("/v1/usage", dependencies=[Depends(require_gateway_key)])
 async def usage() -> dict[str, Any]:
     """各模型进程内累计的 Token 用量，进程重启后清零。"""
 
@@ -42,7 +57,8 @@ async def usage() -> dict[str, Any]:
 
 # 这个函数刻意只留流式与非流式两条分支，且都把编排交给 gateway：
 # 让"协议外形"和"编排细节"的分界线一眼可见，也方便对照 OpenAI 文档逐个核对。
-@router.post("/v1/chat/completions")
+# 认证放在依赖层，流式与非流式共用同一检查，避免 SSE 分支漏掉鉴权。
+@router.post("/v1/chat/completions", dependencies=[Depends(require_gateway_key)])
 async def chat_completions(payload: ChatCompletionRequest):
     """stream=true（默认）返回 text/event-stream，stream=false 返回完整 JSON。"""
 

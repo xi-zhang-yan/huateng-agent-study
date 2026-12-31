@@ -47,17 +47,19 @@ class UsageMeter:
         record.requests += 1
         # 上游没返回用量时不会被累加（调用方只在拿到 Usage 时才上报），
         # 因此这里的数字是"已知用量"，不会把缺失值当成 0 混进平均值。
-        return record
+        # 不把内部可变记录暴露给调用方，避免外部改写统计值。
+        return record.model_copy()
 
     def get(self, model: str) -> ModelUsage | None:
-        return self._usage.get(model)
+        record = self._usage.get(model)
+        return record.model_copy() if record is not None else None
 
     def total_tokens(self, model: str) -> int:
         record = self._usage.get(model)
         return record.total_tokens if record else 0
 
     def snapshot(self) -> dict[str, ModelUsage]:
-        return dict(self._usage)
+        return {model: record.model_copy() for model, record in self._usage.items()}
 
     # 提供按模型重置：测试或换 Key 后通常只想清一条，全清会让 /v1/usage 突然归零，
     # 掩盖正在排查的问题。

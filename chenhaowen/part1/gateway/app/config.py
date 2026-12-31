@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 # 真实配置在前、示例配置在后：仓库里提交含密钥的 gateway.yaml 会直接泄漏，
@@ -66,8 +66,11 @@ class Settings(BaseModel):
     # 备用链：模型名 -> 备用模型名列表，主模型不可用时按序切换。
     # 默认给空 dict 而不是 None：调用方总能直接遍历，不必在每个使用点判空。
     fallbacks: dict[str, list[str]] = {}
-    timeout: float = 60.0
-    max_steps: int = 6
+    timeout: float = Field(default=60.0, gt=0)
+    max_steps: int = Field(default=6, ge=1)
+    # 调用方 Key 只用于验证请求，不与上游厂商 Key 混用；空列表保留本地开发模式。
+    # 通过 gateway.yaml 的 server.api_keys 加载，Settings 固化后所有请求使用同一份配置。
+    api_keys: tuple[str, ...] = ()
 
 
 # 递归遍历是必要的：api_key 往往嵌在 providers -> 某厂商 -> api_key 三层之下，
@@ -128,8 +131,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
         # list(chain) 复制一份：yaml 里的对象是可变列表，转成新列表可防止
         # 后续有人拿到 Settings 后又把原来的数据结构改掉，破坏"配置不可变"的约定。
         fallbacks={name: list(chain) for name, chain in (data.get("fallbacks") or {}).items()},
-        # 这里用 or 兜底，意味着配置里写 0 会被当成"没填"而回落到默认值；
-        # 将来若要支持"不超时"，必须改成显式的 is None 判断，不能靠 or。
-        timeout=data.get("timeout") or 60.0,
-        max_steps=data.get("max_steps") or 6,
+        # 只在字段缺失/null 时使用默认值；显式写 0 会交给 Field 校验并报配置错误。
+        timeout=60.0 if data.get("timeout") is None else data["timeout"],
+        max_steps=6 if data.get("max_steps") is None else data["max_steps"],
+        # tuple 防止请求运行期间改动 Key 列表；服务重启后才应用配置变更。
+        api_keys=tuple((data.get("server") or {}).get("api_keys") or ()),
     )

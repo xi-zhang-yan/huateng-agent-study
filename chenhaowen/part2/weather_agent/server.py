@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import os
+import hmac
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -41,12 +43,13 @@ def create_app() -> FastAPI:
     settings = LLMSettings.from_env()
     loop = AgentLoop(runtime, registry, settings)
 
-    # 全开放 CORS 只图本地演示方便：生产环境要换成白名单，否则任意站点都能替你调这些接口。
+    # 显式来源白名单；默认仅允许本机页面来源，部署时通过 WEATHER_CORS_ORIGINS 扩展。
+    cors_origins = [origin.strip() for origin in os.getenv("WEATHER_CORS_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000").split(",") if origin.strip()]
     app = FastAPI(title="Weather Tool Runtime", version="1.0.0")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=cors_origins,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -58,12 +61,11 @@ def create_app() -> FastAPI:
     app.state.loop = loop
     app.state.settings = settings
 
-    # 兜底异常处理：FastAPI 默认返回纯文本，前端按 JSON 解析会直接崩。
-    # 统一包成 {"error": {...}}，页面至少能弹出一句人话。
+    # 对外只返回稳定错误码；异常正文可能含 URL、请求参数或凭据，留给服务端日志处理。
     @app.exception_handler(Exception)
     async def unhandled(_request, exc: Exception) -> JSONResponse:
         return JSONResponse(
-            {"error": {"code": "INTERNAL_ERROR", "message": f"{type(exc).__name__}: {exc}"}},
+            {"error": {"code": "INTERNAL_ERROR", "message": "服务内部错误"}},
             status_code=500,
         )
 
@@ -116,12 +118,12 @@ def create_app() -> FastAPI:
     @app.post("/api/weather")
     async def weather(
         payload: dict[str, Any] = Body(...),
-        x_user: str = Header(default="web-guest"),
-        x_role: str = Header(default="viewer"),
+        authorization: str | None = Header(default=None),
     ) -> JSONResponse:
         # 每次请求一个新 trace_id：后面的 trace 事件和审计记录都靠它串成一串。
         trace_id = _new_trace_id()
-        ctx = build_context(x_user, x_role, trace_id, source="web")
+        # HTTP 请求不能自选 user/role；未接登录系统时固定为只读 guest 身份。
+        ctx = _request_context(authorization, trace_id, "web")
         call = ToolCall(
             id=f"call_{uuid.uuid4().hex[:10]}",
             name="get_weather",
@@ -152,7 +154,7 @@ def create_app() -> FastAPI:
     # 聊天入口，默认走 SSE 流式。原因很实际：模型回答要几秒到几十秒，
     # 一次性等完用户会以为页面卡死；流式可以先把字一个个吐出来，观感差别很大。
     @app.post("/api/chat")
-    async def chat(payload: dict[str, Any] = Body(...)):
+    async def chat(payload: dict[str, Any] = Body(...), authorization: str | None = Header(default=None)):
         # 空消息直接 400：宁可早失败，也别带着空字符串白白消耗一次模型调用。
         message = str(payload.get("message") or "").strip()
         if not message:
@@ -161,12 +163,8 @@ def create_app() -> FastAPI:
         # 默认 True：不传 stream 也按流式处理，浏览器天然支持 EventSource；
         # 只有需要一次性拿完整 JSON 的脚本/测试才显式传 false。
         stream_mode = bool(payload.get("stream", True))
-        ctx = build_context(
-            str(payload.get("user_id") or "web-guest"),
-            str(payload.get("role") or "viewer"),
-            trace_id,
-            source="model",
-        )
+        # 忽略请求体中的身份字段，身份只从已验证的服务端凭据映射得到。
+        ctx = _request_context(authorization, trace_id, "model")
 
         # SSE 分支：用一个 async generator 当管道，模型吐出什么就往下游写什么。
         if stream_mode:
@@ -189,7 +187,7 @@ def create_app() -> FastAPI:
                         {
                             "type": "error",
                             "code": "LLM_REQUEST_FAILED",
-                            "message": f"{type(exc).__name__}: {exc}",
+                            "message": "模型请求失败",
                         }
                     )
                 # [DONE] 是给前端的结束哨兵：浏览器见到它就关连接、停掉加载动画。
@@ -217,7 +215,7 @@ def create_app() -> FastAPI:
             )
         except RuntimeError as exc:
             return JSONResponse(
-                {"error": {"code": "LLM_REQUEST_FAILED", "message": str(exc)}},
+                {"error": {"code": "LLM_REQUEST_FAILED", "message": "模型请求失败"}},
                 status_code=502,
             )
         # 附加字段和流式的 final 事件保持一致：trace 用于复盘，
@@ -253,9 +251,24 @@ def create_app() -> FastAPI:
 # 环境变量的薄封装：/api/health 与 /api/config 都要回显数据源模式，
 # 集中一处读取，避免哪天改了变量名却漏改其中一个。
 def _data_source_mode() -> str:
-    import os
-
     return os.getenv("WEATHER_SOURCE", "auto")
+
+
+def _request_context(authorization: str | None, trace_id: str, source: str):
+    """从服务端配置的 Bearer Key 解析身份；未配置 Key 时只给固定只读 guest。"""
+    raw = os.getenv("WEATHER_API_KEYS", "").strip()
+    if not raw:
+        return build_context("web-guest", "guest", trace_id, source=source)
+    try:
+        key_map = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("WEATHER_API_KEYS 必须是 JSON 对象") from exc
+    scheme, _, token = (authorization or "").partition(" ")
+    identity = next((value for key, value in key_map.items() if hmac.compare_digest(token, key)), None) if scheme.lower() == "bearer" else None
+    if not isinstance(identity, dict):
+        raise HTTPException(status_code=401, detail="missing_or_invalid_api_key", headers={"WWW-Authenticate": "Bearer"})
+    # role 由服务端 Key 映射提供，绝不从请求头或请求体读取。
+    return build_context(str(identity.get("user_id", "api-client")), str(identity.get("role", "guest")), trace_id, source=source, tenant=str(identity.get("tenant", "default")))
 
 
 # SSE 协议规定每条消息以 "data: " 开头、以空行结尾；

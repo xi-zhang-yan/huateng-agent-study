@@ -239,7 +239,7 @@ class BaseAdapter(ABC):
         # 末尾斜杠先去掉，否则拼出来会是 //api/chat 这种双重斜杠。
         self.base_url = (base_url or self.default_base_url).rstrip("/")
         # 超时按实例保存：不同厂商的合理等待时间差别很大，写死成模块常量迟早要改。
-        self.timeout = timeout or self.timeout
+        self.timeout = self.timeout if timeout is None else timeout
         # 注入的 client 优先：线上复用连接池，测试里换成假上游，都不用改调用代码。
         self._client = client or httpx.AsyncClient(timeout=self.timeout)
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import time
 import uuid
@@ -135,6 +136,8 @@ class TraceStore:
 
     # 倒序返回：最新的 trace 排最前，符合"先看最近异常"的排查习惯。
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
         items = list(self._traces.values())[-limit:]
         return [copy.deepcopy(item) for item in reversed(items)]
 
@@ -158,7 +161,7 @@ class AuditLog:
         role: str,
         source: str,
         status: str,
-        arguments: Any,
+        args_digest: str,
         duration_ms: float,
         error_code: str | None = None,
     ) -> dict[str, Any]:
@@ -174,13 +177,17 @@ class AuditLog:
             "status": status,
             "error_code": error_code,
             "duration_ms": round(duration_ms, 2),
-            "arguments": arguments,
+            # 审计需要能关联“同一组参数”，但不应持久化原始入参；摘要可用于核对，不能还原敏感值。
+            "args_digest": args_digest,
         }
         self._records.appendleft(entry)
         return entry
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
-        return list(self._records)[:limit]
+        if limit <= 0:
+            return []
+        # 审计记录是诊断证据；返回副本，避免 API 调用方改写内存中的原始记录。
+        return copy.deepcopy(list(self._records)[:limit])
 
 
 # 注册表是"模型可见工具集"的唯一出口：Runtime 用它查实现，Agent 用 snapshot() 拿公开描述。
@@ -227,10 +234,15 @@ class ToolRuntime:
         registry: ToolRegistry,
         audit: AuditLog | None = None,
         traces: TraceStore | None = None,
+        max_concurrency: int = 8,
     ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency 必须至少为 1")
         self.registry = registry
         self.audit = audit or AuditLog()
         self.traces = traces or TraceStore()
+        # 单批工具调用不能无上限冲击外部服务；超时从排队开始计算，避免排队请求失去预算约束。
+        self._semaphore = asyncio.Semaphore(max_concurrency)
         #: 证据计数器：非法调用时 handler_calls 必须保持为 0
         self.handler_calls: dict[str, int] = {}
         # rejected 单独计数：拒绝率是"模型是否在乱猜工具"最直接的信号。
@@ -249,8 +261,9 @@ class ToolRuntime:
                 ctx.trace_id, stage=stage, status=status, detail=detail, duration_ms=duration_ms, **trace_args
             )
 
-        # 第一件事就把原始参数写进 Trace：后面校验可能失败，但"模型提交了什么"必须留痕。
-        trace("received", "ok", f"arguments={_short(call.arguments)}")
+        # 收到阶段只记参数摘要，不记原文：Trace 会通过 HTTP 暴露，原始入参可能含个人信息。
+        args_digest = _args_digest(call.arguments)
+        trace("received", "ok", f"args_sha256={args_digest}")
 
         # 工具白名单先于一切：注册表里没有的名字，连解析参数都不必做就直接拒绝。
         tool = self.registry.get(call.name)
@@ -285,7 +298,6 @@ class ToolRuntime:
                     f"参数未通过 Input Schema：{format_validation_error(exc)}",
                     "只允许填写公开 Schema 中的字段，且类型必须一致",
                 ),
-                arguments=payload,
             )
         trace("input_validated", "ok", f"参数通过 {tool.definition.input_model.__name__} 校验")
 
@@ -298,7 +310,6 @@ class ToolRuntime:
                     f"角色 {ctx.role} 缺少权限 {tool.definition.permission}",
                     "不要重试同一调用；提示用户切换身份或联系管理员",
                 ),
-                arguments=payload,
             )
 
         # 高风险工具再加一道审批闸门：审批记录同样来自 ctx，模型无法自称"已经批准"。
@@ -310,7 +321,6 @@ class ToolRuntime:
                     "该工具属于高风险操作，缺少人工审批记录",
                     "进入人工确认流程后再重试",
                 ),
-                arguments=payload,
             )
         trace(
             "authorized",
@@ -326,13 +336,15 @@ class ToolRuntime:
         # 重试是"有限且带预算"的：次数由工具定义写死，每次尝试都受同一个 timeout_s 约束。
         for attempt in range(1, attempts + 1):
             exec_started = time.perf_counter()
-            # 计数器只在这里自增：handler_calls 就是"副作用真正发生过几次"的证词。
-            self.handler_calls[call.name] = self.handler_calls.get(call.name, 0) + 1
             try:
                 # wait_for 提供硬超时：超时后协程被取消，不会在后台偷偷把活干完。
-                output = await asyncio.wait_for(
-                    tool.handler(params, ctx), timeout=tool.definition.timeout_s
-                )
+                async def invoke() -> StrictModel:
+                    async with self._semaphore:
+                        # 只在真正进入 handler 前计数；排队超时不能算成发生过副作用。
+                        self.handler_calls[call.name] = self.handler_calls.get(call.name, 0) + 1
+                        return await tool.handler(params, ctx)
+
+                output = await asyncio.wait_for(invoke(), timeout=tool.definition.timeout_s)
                 error = None
             except (asyncio.TimeoutError, TimeoutError):
                 error = ToolError.of(
@@ -344,10 +356,10 @@ class ToolRuntime:
             # 其它异常一律降级成 UPSTREAM_ERROR，栈信息与内部实现绝不原样漏给模型。
             except ToolFailure as exc:
                 error = exc.error
-            except Exception as exc:  # noqa: BLE001 - handler 内部异常统一归一化
+            except Exception:  # noqa: BLE001 - handler 内部异常统一归一化并隐藏实现细节
                 error = ToolError.of(
                     ToolErrorCode.UPSTREAM_ERROR,
-                    f"{type(exc).__name__}: {exc}",
+                    "工具执行失败",
                     "属于瞬时故障，可在预算内重试",
                 )
             exec_ms = (time.perf_counter() - exec_started) * 1000
@@ -359,7 +371,7 @@ class ToolRuntime:
             trace(
                 "executed",
                 "error",
-                f"attempt {attempt}/{attempts} 失败：{error.code.value} {error.message}",
+                f"attempt {attempt}/{attempts} 失败：{error.code.value}",
                 round(exec_ms, 2),
             )
             # 三个条件缺一不可：错误本身可重试、工具幂等、预算还没用完。
@@ -402,22 +414,10 @@ class ToolRuntime:
     async def execute_batch(
         self, calls: Iterable[ToolCall], ctx: ExecutionContext
     ) -> list[ToolResultMessage]:
-        """并行执行一批调用：调用 ID 跟着协程走，不按完成顺序猜结果。"""
+        """并发执行一批调用并按输入顺序返回；调用方可直接按 tool_call_id 回写结果。"""
 
-        async def bound(call: ToolCall) -> tuple[str, ToolResultMessage]:
-            result = await self.execute(call, ctx)
-            return call.id, result
-
-        # 返回 (call.id, result) 元组，让"身份"和"结果"绑在一起穿过并发的乱序完成。
-        tasks = [asyncio.create_task(bound(call)) for call in calls]
-        results: list[ToolResultMessage] = []
-        for task in asyncio.as_completed(tasks):
-            call_id, result = await task
-            # 自检而非信任：一旦 ID 对不上宁可抛错中断，也不把别人的结果喂给模型。
-            if result.tool_call_id != call_id:
-                raise RuntimeError("tool_call_id 与执行对象错配")
-            results.append(result)
-        return results
+        # gather 保持输入顺序，且父任务取消时会取消正在等待/执行的子任务，避免断开的请求留下后台执行。
+        return await asyncio.gather(*(self.execute(call, ctx) for call in calls))
 
     # -- 内部 -------------------------------------------------------------
 
@@ -430,12 +430,11 @@ class ToolRuntime:
         started: float,
         trace,
         error: ToolError,
-        arguments: Any = None,
     ) -> ToolResultMessage:
         self.rejected += 1
         trace("rejected", "error", f"{error.code.value}：{error.message}")
         return self._finish(
-            call, ctx, started, trace, ok=False, error=error, content=None, arguments=arguments
+            call, ctx, started, trace, ok=False, error=error, content=None
         )
 
     # 唯一的结果出口：成功与失败共用同一条路径拼 ToolResultMessage 并落审计，
@@ -450,7 +449,6 @@ class ToolRuntime:
         ok: bool,
         error: ToolError | None,
         content: StrictModel | None,
-        arguments: Any = None,
     ) -> ToolResultMessage:
         duration_ms = (time.perf_counter() - started) * 1000
         # 成功回业务体、失败回 {"error": ...}：两种 body 形状都稳定，模型才学得会分支处理。
@@ -462,8 +460,6 @@ class ToolRuntime:
             body = {"error": error.model_dump()}
             trace("completed", "error", f"结构化错误 {error.code.value}", round(duration_ms, 2))
 
-        trace("audited", "ok", "审计已落库", round(duration_ms, 2))
-        # 参数优先用"已校验后的 payload"，校验没过时退回原始字符串，保证审计不断档。
         self.audit.record(
             trace_id=ctx.trace_id,
             tool_call_id=call.id,
@@ -472,10 +468,11 @@ class ToolRuntime:
             role=ctx.role,
             source=ctx.source,
             status="ok" if ok else "rejected",
-            arguments=arguments if arguments is not None else _safe_json(call.arguments),
+            args_digest=_args_digest(call.arguments),
             duration_ms=duration_ms,
             error_code=error.code.value if error else None,
         )
+        trace("audited", "ok", "审计已记录", round(duration_ms, 2))
         return ToolResultMessage(
             tool_call_id=call.id,
             name=call.name,
@@ -486,15 +483,6 @@ class ToolRuntime:
         )
 
 
-# 进日志/追踪之前一律截断：原始 arguments 可能很长，也可能被塞进诱导性长文本。
-def _short(text: str, limit: int = 240) -> str:
-    text = text or ""
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-# 审计里的 arguments 尽量存成结构化 JSON；解析不了就原样存字符串，不丢证据也不抛错。
-def _safe_json(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        return text
+# Trace 与 Audit 共用同一个原始调用参数摘要；使用 UTF-8 字节计算，保证跨进程复算一致。
+def _args_digest(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
