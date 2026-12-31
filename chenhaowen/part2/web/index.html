@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Weather Tool · Function Calling 可视化</title>
+<!-- 全局样式：暗色玻璃拟态主题，颜色变量、卡片布局与各区块组件样式都集中在这里 -->
 <style>
   :root {
     --bg: #0a0e1a;
@@ -297,6 +298,7 @@
 </style>
 </head>
 <body>
+<!-- 背景光晕：三个模糊色块缓慢浮动，纯装饰且不接收鼠标事件 -->
 <div class="aurora"><span></span><span></span><span></span></div>
 
 <div class="shell">
@@ -320,9 +322,11 @@
     </div>
   </header>
 
+  <!-- 主体两列：左列是天气数据面板，右列是工具契约与调用链、审计 -->
   <div class="grid">
     <!-- ======================= 主列 ======================= -->
     <div class="col">
+      <!-- 查询面板：绕开模型直接向 Runtime 发 Tool Call，另带一个注入非法参数的按钮 -->
       <section class="card">
         <div class="card-head">
           <h2>发起一次工具调用</h2>
@@ -349,6 +353,7 @@
         </p>
       </section>
 
+      <!-- 天气面板：当前天气主指标，数值全部来自 Tool Result，不由模型生成 -->
       <section class="card hero">
         <div class="hero-top">
           <div class="place" id="placeName">等待调用<span><small id="placeMeta">还没有产生 Tool Result</small></span></div>
@@ -366,6 +371,7 @@
         </div>
       </section>
 
+      <!-- 温度曲线：手写 SVG，坐标在 renderChart 里按 viewBox 换算，非图表库 -->
       <section class="card">
         <div class="card-head">
           <h2>未来 24 小时</h2>
@@ -377,6 +383,7 @@
         </div>
       </section>
 
+      <!-- 逐日预报：区间条按当周最低/最高温做相对定位，方便横向比较温差 -->
       <section class="card">
         <div class="card-head">
           <h2>逐日预报</h2>
@@ -388,6 +395,7 @@
 
     <!-- ======================= 侧列 ======================= -->
     <div class="col">
+      <!-- 工具契约：展示模型实际看到的 Tool JSON 与输出 Schema，不含 handler 与权限细节 -->
       <section class="card">
         <div class="card-head">
           <h2>工具契约</h2>
@@ -396,6 +404,7 @@
         <div id="toolBox"><div class="empty">加载中…</div></div>
       </section>
 
+      <!-- 调用链：Runtime 每阶段一条，用来证明校验与授权发生在 handler 之前 -->
       <section class="card">
         <div class="card-head">
           <h2>Tool Call 链路</h2>
@@ -404,6 +413,7 @@
         <div class="timeline" id="traceList"><div class="empty">还没有调用记录。</div></div>
       </section>
 
+      <!-- 审计：谁在何时调用了哪个工具、耗时多少、是否被拦下 -->
       <section class="card">
         <div class="card-head">
           <h2>Audit 审计</h2>
@@ -415,6 +425,7 @@
   </div>
 
   <!-- ======================= 对话 ======================= -->
+  <!-- 对话区：真实 Agent Loop + SSE 流式输出，工具结果回填到上方面板 -->
   <section class="card chat-card">
     <div class="card-head">
       <h2>用自然语言提问（真实 Agent Loop）</h2>
@@ -446,9 +457,12 @@
   </footer>
 </div>
 
+<!-- 全局错误提示条：底部浮出，约 2.8 秒后自动收起 -->
 <div class="toast" id="toast"></div>
 
+<!-- 前端逻辑：无框架单文件脚本，负责取配置、发起调用、渲染面板与解析 SSE 流 -->
 <script>
+// 全局状态：当前查询口径（天数/单位）、后端配置、工具契约，以及请求互斥标志
 const state = {
   days: 3,
   unit: "celsius",
@@ -457,8 +471,10 @@ const state = {
   busy: false,
 };
 
+// 按 id 取元素的简写，全文所有 DOM 操作都经由它
 const $ = (id) => document.getElementById(id);
 
+// 底部浮动错误提示：同一时刻只显示一条，后到的提示会重置计时
 function toast(message) {
   const el = $("toast");
   el.textContent = message;
@@ -468,6 +484,7 @@ function toast(message) {
 }
 
 /* ---------------- 天气图标（纯 SVG，不依赖外部资源） ---------------- */
+// 按天气类型拼出头像 SVG：渐变 id 带上 kind 与尺寸，避免同页多个图标互相覆盖
 function iconSvg(kind, size = 40) {
   const c = {
     clear: ["#ffcf5c", "#ff9d4d"],
@@ -542,6 +559,7 @@ function iconSvg(kind, size = 40) {
 }
 
 /* ---------------- 启动 ---------------- */
+// 启动流程：并发拉配置、工具契约与审计，渲染首屏后自动跑一次默认查询
 async function boot() {
   try {
     const [configRes, toolsRes, auditRes] = await Promise.all([
@@ -563,11 +581,13 @@ async function boot() {
   }
 }
 
+// 状态灯：默认绿色表示正常，warn 黄、off 红，对应顶栏三个胶囊
 function setDot(id, kind) {
   const el = $(id);
   el.className = "dot" + (kind === "warn" ? " warn" : kind === "off" ? " off" : "");
 }
 
+// 渲染顶栏状态与工具契约面板：模型只看得到 schema，看不到 handler 与权限判定
 function renderConfig(config, tool) {
   const sourceText = { auto: "自动（真实优先）", live: "Open-Meteo 实时", fixture: "离线演示数据" }[config.data_source] || config.data_source;
   $("statusSource").textContent = "数据源 · " + sourceText;
@@ -611,6 +631,7 @@ function renderConfig(config, tool) {
 }
 
 /* ---------------- 确定性调用 ---------------- */
+// 确定性调用：直接 POST /api/weather，不经过模型；成功渲染数据，失败渲染拒绝态
 async function queryWeather(payload) {
   if (state.busy) return;
   state.busy = true;
@@ -649,6 +670,7 @@ async function queryWeather(payload) {
   }
 }
 
+// 用 Tool Result 填满左侧面板：当前天气、图标、四项指标，再分别画曲线与逐日卡片
 function renderWeather(d) {
   const cur = d.current;
   $("placeName").innerHTML = `${escapeHtml(d.city)}<span><small>${escapeHtml([d.region, d.country].filter(Boolean).join(" · "))} · ${escapeHtml(d.timezone)}</small></span>`;
@@ -665,6 +687,7 @@ function renderWeather(d) {
   renderDaily(d.daily, d.unit);
 }
 
+// 被拒绝时补一行错误码与 handler 实际调用次数，用 0 证明这次调用没有副作用
 function renderRejected(data) {
   const err = data.error || {};
   const bubble = $("dailySub");
@@ -672,6 +695,7 @@ function renderRejected(data) {
 }
 
 /* ---------------- 图表 ---------------- */
+// 手绘折线图：把逐小时温度映射到 viewBox 坐标，再叠加降水概率柱、网格与悬停提示
 function renderChart(hourly, unit) {
   if (!hourly || hourly.length < 2) {
     $("tempChart").innerHTML = `<div class="empty">数据不足，无法绘制曲线。</div>`;
@@ -681,8 +705,10 @@ function renderChart(hourly, unit) {
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const temps = hourly.map((h) => h.temperature);
   const rawMin = Math.min(...temps), rawMax = Math.max(...temps);
+  // 上下各留 35% 余量避免曲线贴边；span 下限取 2，防止恒温时除以零
   const span = Math.max(rawMax - rawMin, 2);
   const lo = rawMin - span * 0.35, hi = rawMax + span * 0.35;
+  // x 按序号等距铺开，y 按温度在 [lo, hi] 中的占比取反，因为 SVG 的 y 轴朝下
   const x = (i) => padL + (plotW * i) / (hourly.length - 1);
   const y = (v) => padT + plotH * (1 - (v - lo) / (hi - lo));
 
@@ -764,6 +790,7 @@ function renderChart(hourly, unit) {
   });
 }
 
+// 用三次贝塞尔把折线磨成平滑曲线：控制点取相邻两点的水平中点，曲线仍穿过每个数据点
 function smooth(pts) {
   let d = `M ${pts[0][0]} ${pts[0][1]}`;
   for (let i = 1; i < pts.length; i++) {
@@ -776,6 +803,7 @@ function smooth(pts) {
 }
 
 /* ---------------- 逐日 ---------------- */
+// 逐日卡片：区间条按当周最低/最高温做相对定位，用 left/width 表示该日温度位置
 function renderDaily(daily) {
   if (!daily || !daily.length) {
     $("dailyGrid").innerHTML = `<div class="empty">暂无数据。</div>`;
@@ -800,6 +828,7 @@ function renderDaily(daily) {
   }).join("");
 }
 
+// 把日期字符串换成中文星期；非法日期返回空串而非抛错，避免整块渲染中断
 function weekday(dateStr) {
   const names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
   const d = new Date(`${dateStr}T00:00:00`);
@@ -807,6 +836,7 @@ function weekday(dateStr) {
 }
 
 /* ---------------- Trace / Audit ---------------- */
+// Runtime 阶段名到中文标签的映射；未收录的 stage 会原样显示
 const STAGE_LABEL = {
   received: "接收 Tool Call",
   input_validated: "Input Schema 校验",
@@ -819,6 +849,7 @@ const STAGE_LABEL = {
   rejected: "拒绝（未进入 handler）",
 };
 
+// 把 Trace 事件渲染成时间线：节点颜色区分正常/告警/错误，并带上每阶段耗时
 function renderTrace(trace, toolCallId) {
   $("traceIdLabel").textContent = toolCallId ? toolCallId : (trace?.trace_id || "—");
   if (!trace || !trace.events?.length) {
@@ -838,6 +869,7 @@ function renderTrace(trace, toolCallId) {
   }).join("");
 }
 
+// 渲染最近审计记录：时间、调用者、工具、耗时与错误码，OK / BLOCKED 一眼可辨
 function renderAudit(records) {
   if (!records.length) {
     $("auditList").innerHTML = `<div class="empty">暂无审计记录。</div>`;
@@ -855,6 +887,7 @@ function renderAudit(records) {
 }
 
 /* ---------------- Chat ---------------- */
+// 对话入口：POST /api/chat 并消费 SSE 流，delta 追加进气泡，final 事件回填 Trace 与天气面板
 async function sendChat() {
   const input = $("chatInput");
   const message = input.value.trim();
@@ -882,6 +915,7 @@ async function sendChat() {
       return;
     }
 
+    // 手写 SSE 解析：按空行切帧，只认 data: 行；读到半帧就留在 buffer 里等下一次 read
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -890,6 +924,7 @@ async function sendChat() {
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let cut;
+      // 一次 read 可能带回多帧，用循环把 buffer 里所有完整的 \n\n 分隔帧都切干净
       while ((cut = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, cut);
         buffer = buffer.slice(cut + 2);
@@ -925,6 +960,7 @@ async function sendChat() {
   }
 }
 
+// 先插入一个空对话气泡并返回文本节点，后续 delta 直接往这个节点追加，避免重建 DOM
 function createStreamingBubble() {
   const wrap = document.createElement("div");
   wrap.className = "msg";
@@ -935,6 +971,7 @@ function createStreamingBubble() {
   return { textEl: wrap.querySelector(".stream-text") };
 }
 
+// 追加一条完整消息气泡；用户输入必须转义，模型侧文本按纯文本插入
 function appendMessage(role, html) {
   const wrap = document.createElement("div");
   wrap.className = `msg ${role === "user" ? "user" : ""}`;
@@ -945,18 +982,21 @@ function appendMessage(role, html) {
 }
 
 /* ---------------- 工具函数 ---------------- */
+// 所有塞进 innerHTML 的动态文本都先过这里，防止 Tool Result 内容被当成标签执行
 function escapeHtml(text) {
   return String(text ?? "").replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[ch]));
 }
 
+// ISO 时间转成 "YYYY-MM-DD HH:MM"，只做字符串裁剪，不在前端重新解析时区
 function fmtDate(iso) {
   if (!iso) return "";
   return iso.replace("T", " ").slice(0, 16);
 }
 
 /* ---------------- 事件绑定 ---------------- */
+// 事件绑定：天数/单位分段切换、查询与攻击按钮、发送按钮、回车发送与示例问题填充
 document.querySelectorAll("#daysSeg button").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#daysSeg button").forEach((b) => b.classList.remove("active"));

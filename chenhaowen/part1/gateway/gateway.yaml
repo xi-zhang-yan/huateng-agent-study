@@ -1,20 +1,28 @@
 # 本地调试配置：只登记 Ollama 本地模型，供 part2 的 Agent 通过网关做 Function Calling
 # 需要云端模型时，在 providers 下增加条目并在 models 里登记对外模型名即可
 
+# 监听：127.0.0.1 只接受本机请求，需要容器或远程访问时改成 0.0.0.0
 server:
   host: 127.0.0.1
   port: 8000
 
+# provider 类型：键名 local 是本文件自取的别名，真正决定协议的是 adapter 字段
+# ollama 适配器连本机端口，不需要 api_key；换云端厂商时要补 api_key 并改用对应 adapter
 providers:
   local:
     adapter: ollama            # 走 Ollama 原生 /api/chat，tools 会原样透传
     base_url: http://localhost:11434
 
 # 对外模型名 -> 厂商 + 上游真实模型 ID
+# 客户端只认 name；provider 必须是上面 providers 的键，model 是 Ollama 里的真实 tag
 models:
   - name: qwen3-local
     provider: local
     model: qwen3-vl:8b
 
 # 本地只有一个模型，不需要备用链
+# 因此主模型失败就直接返回 503，没有可切换的兜底对象
 fallbacks: {}
+
+# 超时与重试：本文件未写 timeout，代码按 60 秒兜底；重试不重发同一模型，
+# 而是按候选链切到下一个模型，所以本地只有一个模型时等于不重试

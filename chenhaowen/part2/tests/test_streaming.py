@@ -36,6 +36,7 @@ class ScriptedBackend:
         raise AssertionError("流式路径不应调用 complete")
 
 
+# 把异步生成器收敛成列表，方便按顺序断言事件序列。
 async def _collect(agen) -> list[dict]:
     return [event async for event in agen]
 
@@ -45,11 +46,14 @@ async def _lines(items: list[str]):
         yield item
 
 
+# 契约：一次工具调用流式产出 turn → delta → tool_call → final，且答疑文本被完整拼接。
+# 必须测：事件顺序是前端唯一依据，顺序错乱会让对话气泡与工具卡片错位或漏更新。
 def test_agent_stream_emits_delta_tool_call_and_final():
     configure_weather_service(WeatherService(source_mode="fixture"))
     registry = ToolRegistry()
     registry.register(WEATHER_TOOL)
     runtime = ToolRuntime(registry)
+    # 两段脚本对应两轮：先决定调用工具，拿到 Tool Result 后再分片输出答案。
     backend = ScriptedBackend(
         [
             [
@@ -99,6 +103,8 @@ def test_agent_stream_emits_delta_tool_call_and_final():
     assert final["trace_id"] == "tr_stream"
 
 
+# 契约：后端流中途抛错时转成 type=error 且 code=LLM_REQUEST_FAILED 的事件，而不是冒泡异常。
+# 必须测：流式路径已经没有异常出口，错误若不转事件，前端会永远停在"思考中"。
 def test_agent_stream_reports_llm_error_as_event():
     registry = ToolRegistry()
     registry.register(WEATHER_TOOL)
@@ -126,6 +132,8 @@ def test_agent_stream_reports_llm_error_as_event():
     assert events[-1]["code"] == "LLM_REQUEST_FAILED"
 
 
+# 契约：SSE 解析层把 delta 归类成 reasoning / content / tool_call / finish 四种事件。
+# 必须测：reasoning_content 与 content 混为一谈，会把模型思维链当正文吐给用户。
 def test_sse_events_keep_reasoning_content_and_tool_calls():
     frames = [
         "data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "想想"}}]}),

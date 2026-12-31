@@ -20,6 +20,7 @@ def _fixture_source():
     configure_weather_service(WeatherService(source_mode="fixture"))
 
 
+# 组装 Loop 夹具：注册天气工具；LLMSettings 指向假地址，真实模型调用会被各用例替换掉。
 def _stack():
     registry = ToolRegistry()
     registry.register(WEATHER_TOOL)
@@ -28,10 +29,13 @@ def _stack():
     return registry, runtime, loop
 
 
+# 契约：Tool Result 以 role=tool 回写对话，且 tool_call_id 与模型给出的 call_A 完全一致。
+# 必须测：id 对不上时协议会报错或模型把结果当成别人的，多轮工具调用会立刻断链。
 def test_loop_writes_back_tool_result_with_same_id():
     registry, runtime, loop = _stack()
     seen: list[list[dict]] = []
 
+    # 两轮假响应：第一轮要求调用 get_weather，第二轮拿到 Tool Result 后直接作答。
     responses = [
         {
             "choices": [
@@ -82,6 +86,8 @@ def test_loop_writes_back_tool_result_with_same_id():
     assert assistant["tool_calls"][0]["id"] == "call_A"
 
 
+# 契约：参数非法时不执行 handler，而是把结构化 error 作为 tool 消息回传让模型自纠。
+# 必须测：错误回写是模型唯一能改正的依据；retryable=False 也必须如实传递，避免它盲目重试。
 def test_loop_reports_invalid_arguments_back_to_model():
     registry, runtime, loop = _stack()
     responses = [
@@ -119,6 +125,8 @@ def test_loop_reports_invalid_arguments_back_to_model():
     assert json.loads(tool_message["content"])["error"]["retryable"] is False
 
 
+# 契约：direct 后端缺少 api_key 时，构造 Loop 就必须抛 LLMNotConfigured。
+# 必须测：缺凭据若不显式报错，会拖到运行期变成一次难以定位的上游 401。
 def test_loop_requires_configuration():
     registry, runtime, _ = _stack()
     # 直连模式必须有 api_key；网关模式的本地 Ollama 不需要密钥
@@ -129,6 +137,8 @@ def test_loop_requires_configuration():
         asyncio.run(loop.run("上海天气", build_context("tester", "viewer", "tr_cfg")))
 
 
+# 契约：gateway 模式允许 api_key 为空（本地 Ollama 无鉴权），并选中 GatewayChatClient。
+# 必须测：两条后端路径凭据要求不同，改配置校验时极易把本地演示模式一起封死。
 def test_gateway_mode_needs_no_api_key():
     registry, runtime, _ = _stack()
     loop = AgentLoop(

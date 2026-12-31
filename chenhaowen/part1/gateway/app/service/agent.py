@@ -13,6 +13,11 @@
 - 知识库不可用：按 kb_fallback 选择停止、切换备用服务或转人工。
 """
 
+# 【位置】本文件是网关里真正"和模型多轮对话"的那一层，由 Gateway.complete / Gateway.stream 调用。
+# 一次 run()/stream() 内部循环做三件事：把历史 messages 发给上游、把 tool_calls 的执行结果
+# 回写成 tool 消息、直到模型不再要工具就产出最终回答。选模型归 Router，抹平厂商差异归 Adapter，
+# 这一层只负责"循环本身"以及循环里各种失败该怎么收场。
+
 from __future__ import annotations
 
 import asyncio
@@ -26,6 +31,7 @@ from app.adapters import AdapterError, BaseAdapter, ChatRequest, ChatResponse, S
 from app.service.fallback import PROTOCOL_VERSION, AnswerCache, answer_cache, task_key
 from app.service.usage import ModelUsage, UsageMeter, usage_meter
 
+# 两段面向用户的固定话术：前者是"还在思考"，后者是知识库挂了转人工。
 FALLBACK_MESSAGE = "当前正在思考中，请稍等。。。"
 HANDOFF_MESSAGE = "知识库暂时不可用，已为您转接人工处理，请稍候。"
 
@@ -40,6 +46,8 @@ ToolRunner = Callable[[str, dict[str, Any]], Awaitable[str]]
 OutputValidator = Callable[[str], list[str]]
 
 
+# 用具名异常而不是返回错误串，是为了把"知识库不可用"和"工具自己报错"区分开，
+# 上层才能按 kb_fallback 决定是停止、切换备用服务还是转人工。
 class KnowledgeBaseUnavailable(Exception):
     """知识库（或外部检索服务）不可用；由工具实现主动抛出。"""
 
@@ -48,6 +56,7 @@ class KnowledgeBaseUnavailable(Exception):
         self.message = message
 
 
+# frozen=True：结果一旦产出就不许再改，避免下游各层偷偷改写状态、排查时对不上。
 class AgentResult(BaseModel):
     """一次 Agent 循环的最终结果。"""
 
@@ -62,6 +71,8 @@ class AgentResult(BaseModel):
     usage: Usage | None = None
 
 
+# 上游没给精确用量时整条链保持 None，而不是当 0 累加：0 会污染 meter 的统计口径，
+# 让"没有数据"和"真的没消耗"混成同一件事。
 def merge_usage(total: Usage | None, extra: Usage | None) -> Usage | None:
     """累加多步调用的用量；整条链上都没有精确值时保持 None。"""
 
@@ -75,6 +86,8 @@ def merge_usage(total: Usage | None, extra: Usage | None) -> Usage | None:
     )
 
 
+# 流式下 tools 的 arguments 是分片到达的，只有 index 相同才属于同一次调用，
+# 所以这里按 index 累加字符串，全部收完才是一段完整 JSON。
 def merge_tool_call(acc: dict[int, dict[str, Any]], delta: dict[str, Any]) -> None:
     """把流式工具调用片段按 index 拼成完整调用；参数是分块到达的。"""
 
@@ -91,9 +104,12 @@ def merge_tool_call(acc: dict[int, dict[str, Any]], delta: dict[str, Any]) -> No
     if function.get("arguments"):
         entry["function"]["arguments"] += function["arguments"]
     if entry["id"] is None:
+        # 少数上游只给 index 不给 id，这里补一个稳定的伪 id，回写 tool 消息时才有得配对。
         entry["id"] = f"call_{index}"
 
 
+# 这个类是整套"可用性兜底"的汇聚点：无响应不直接抛给调用方，而是返回兜底文案；
+# 只有 fallback_enabled=False（说明网关还有备用模型可试）时才抛可重试错误，让上层去换模型。
 class AgentLoop:
     """驱动"模型思考 -> 执行工具 -> 继续思考"的循环。
 
@@ -103,6 +119,12 @@ class AgentLoop:
     并同步记入 meter（默认进程级共享），用于统计当前模型累计消耗。
     """
 
+    # 这里有三个容易混淆的"次数"，它们是逐层收窄的关系，不是相乘的关系：
+    #   max_steps   循环轮数，每轮最多一次模型调用加一批工具执行；
+    #   retries     单次上游调用的重试次数，只作用在 _call / _stream_step 内部；
+    #   max_repairs 输出结构校验失败后，让模型自我修复的次数。
+    # 一次请求的上游调用上限约为 max_steps * (1 + retries)，网关那层再乘候选模型数。
+    # 如果每一层都各自放大重试，真实打到上游的 QPS 会成倍膨胀，所以退避重试只放在最内层。
     def __init__(
         self,
         adapter: BaseAdapter,
@@ -182,6 +204,8 @@ class AgentLoop:
                 protocol_version=self.protocol_version,
             )
 
+    # 回放的是"同一问题近期成功过的答案"，只是替用户挡住一次白屏：结果上打 degraded
+    # 标记，调用方据此知道这是旧答案而不是本轮新生成的。
     def _degrade(self, request: ChatRequest, step: int, usage: Usage | None) -> AgentResult | None:
         """回放同一问题近期成功生成的只读答案；无安全结果时返回 None。"""
 
@@ -198,6 +222,8 @@ class AgentLoop:
             return degraded
         return AgentResult(content=self.fallback_message, steps=step, fallback=True, usage=usage)
 
+    # 所有"模型不干了"的分支都从这里收口：非流式和流式共用同一套判定，
+    # 免得两个入口对"该兜底还是该抛错"给出不一致的结论。
     def _unavailable(self, request: ChatRequest, step: int, usage: Usage | None) -> AgentResult:
         """模型不可用：允许兜底时降级，否则抛可重试错误供上层切换模型。"""
 
@@ -205,9 +231,13 @@ class AgentLoop:
             raise AdapterError(503, "upstream_unavailable", "模型不可用", retryable=True)
         return self._degrade_or_fallback(request, step, usage)
 
+    # 非流式主流程：一轮循环对应一次模型调用；模型要工具就执行完继续下一轮，
+    # 不要工具就校验、缓存并收尾。
     async def run(self, request: ChatRequest) -> AgentResult:
         """非流式执行：返回最终回答，无响应时返回兜底文案。"""
 
+        # 拷贝一份：本轮追加的消息不该写回调用方传进来的 request，重试或切模型时
+        # 都要能从原始历史重新开始。
         messages = list(request.messages)
         usage: Usage | None = None
         repairs = 0
@@ -222,10 +252,14 @@ class AgentLoop:
 
             self._record(request.model, response.usage)
             usage = merge_usage(usage, response.usage)
+            # 既没有正文也没有工具调用，等于模型空转了一圈，按"无响应"处理，
+            # 而不是把空字符串当成正常答案返回给客户端。
             if not response.content and not response.tool_calls:
                 return self._unavailable(request, step, usage)
 
             if response.tool_calls and self.tool_runner is not None:
+                # assistant 消息必须先落历史，再去执行工具：OpenAI 协议要求 tool 结果
+                # 紧跟在同一批 tool_calls 的 assistant 消息之后，顺序反了上游直接 400。
                 messages.append(
                     {
                         "role": "assistant",
@@ -263,6 +297,8 @@ class AgentLoop:
         # 轮数耗尽仍没有最终回答，同样按"还在思考"处理。
         return self._unavailable(request, self.max_steps, usage)
 
+    # emitted_any 是流式下的分界线：一旦向客户端发过增量，后面就不允许再用兜底文案
+    # 替换正文，只能补一个 finish=error 收尾。
     async def stream(self, request: ChatRequest) -> AsyncIterator[StreamChunk]:
         """流式执行：逐块转发增量，只在客户端还没收到正文时补兜底文案。
 
@@ -331,6 +367,7 @@ class AgentLoop:
                 usage = merge_usage(usage, step_usage)
 
             if calls and self.tool_runner is not None:
+                # 与非流式同理：assistant(tool_calls) 先入历史，tool 结果才有地方挂。
                 messages.append({"role": "assistant", "content": "", "tool_calls": list(calls.values())})
                 try:
                     messages.extend(await self._run_tools(calls.values()))
@@ -394,6 +431,8 @@ class AgentLoop:
         if usage is not None:
             yield StreamChunk(kind="usage", data=usage)
 
+    # 重试窗口只覆盖"还没吐出任何一块"的阶段：yielded 一旦为真，再重试就会让客户端
+    # 收到重复片段。所以判断顺序是 先看 yielded、再看 retryable、最后看次数。
     async def _stream_step(self, request: ChatRequest) -> AsyncIterator[StreamChunk]:
         """单步流式调用；首块之前失败时按退避策略重试。"""
 
@@ -410,6 +449,8 @@ class AgentLoop:
                     raise
                 await asyncio.sleep(self._backoff(attempt, exc))
 
+    # 指数退避给上游喘息时间；上游给了 Retry-After 就取较大值表示尊重它的指令，
+    # max_backoff 封顶则防止重试几次后把等待拉到分钟级、把请求挂死。
     def _backoff(self, attempt: int, error: AdapterError | None = None) -> float:
         """指数退避；上游给了 Retry-After 时以它为准，并受 max_backoff 封顶。"""
 
@@ -421,6 +462,8 @@ class AgentLoop:
                 pass
         return min(delay, self.max_backoff)
 
+    # 超时被翻译成 504 并标成 retryable，这样"上游慢"和"上游拒绝"在上层看来
+    # 走的是同一套重试/切换路径，不用每个调用点都判断一次超时。
     async def _call(self, request: ChatRequest) -> ChatResponse:
         """带退避重试的非流式调用；超时与限流在重试耗尽后统一抛出。"""
 
@@ -441,6 +484,8 @@ class AgentLoop:
         assert last is not None
         raise last
 
+    # tool_call_id 必须和模型给的 id 原样回写：上游靠它把"这条结果属于哪次调用"对上，
+    # 自己生成或改写 id，下一轮模型就看不到工具结果，甚至直接报 400。
     async def _run_tools(self, calls: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         """依次执行工具，并把结果包装成 OpenAI 风格的 tool 消息。"""
 
@@ -459,6 +504,8 @@ class AgentLoop:
             )
         return results
 
+    # 切换只对"知识库不可用"生效，工具自身的其它异常照常抛出：
+    # 备用检索服务和主服务的接口一致，换过去才有意义。
     async def _execute_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """执行单个工具；知识库不可用时按策略切换备用服务。"""
 
@@ -469,6 +516,7 @@ class AgentLoop:
                 return await self.fallback_tool_runner(name, arguments)
             raise
 
+    # 默认走 handoff：知识库挂了时"假装还能答"危害最大，交给人工比给个残缺答案更稳妥。
     def _kb_result(self, exc: KnowledgeBaseUnavailable, step: int, usage: Usage | None) -> AgentResult:
         """知识库不可用的收尾：转人工或停止并给出说明。"""
 
